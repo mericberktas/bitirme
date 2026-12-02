@@ -1,0 +1,92 @@
+# Main-line recipe with MoganBERT-Embed as a third teacher: 1k-base student, BGE-M3 + instructed 8K-embed +
+# MoganBERT-Embed (equal weights), mix v3 + domain texts (450K, fingerprint 47380f3004a8b2eb), lr 1e-4, 21,600 steps.
+# MoganBERT's cache: the first 19 shards are copied from its 200K-mix cache (encode_teachers --seed-from-corpus
+# mix_v2_200k.jsonl), 26 are encoded. The pilot (200K mix, 5400 steps) used the PLAIN 8K teacher: three teachers
+# 67.90 / 68.04 (seeds 42/43) vs BGE + MoganBERT 67.75 / 67.63 and BGE + 8K 67.16 / 67.25.
+# Reference: main_v3dom_s21600 (same recipe without MoganBERT), TR-MTEB 68.27 / 68.30 (seeds 42/43); the only change
+# is the third teacher.
+#   teachers.0 = bge_m3     teachers.1 = modernbert_tr_embed_instr     teachers.2 = moganbert_embed
+
+name: mix_v3dom_three_instr8k_mogan
+output_dir: /content/drive/MyDrive/bitirme/runs
+local_tmp_dir: /content/ckpt_staging
+tensorboard: true
+
+teachers:
+  - name: bge_m3
+    hf_id: BAAI/bge-m3
+    revision: 5617a9f61b028005a4858fdac845db406aefb181
+    dim: 1024
+    doc_prefix: ""
+    max_length: 512
+    batch_size: 64
+    dtype: float16
+    weight: 1.0
+  - name: modernbert_tr_embed_instr
+    hf_id: ytu-ce-cosmos/modernbert-tr-embed
+    revision: 855820e0079102805908d60d32cd9fd59c970b80
+    dim: 768
+    doc_prefix: ""
+    max_length: 512
+    batch_size: 64
+    dtype: float32
+    weight: 1.0
+    # Model card (config_sentence_transformers.json, "query" prompt): a real line break and NO space after "Query:".
+    # Only the questions of the mix (90,000 of 450,000 texts) get it; everything else is copied from the plain cache.
+    query_prefix: "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+    query_sources:
+      - /content/drive/MyDrive/bitirme/data/mix/mix_v3dom_450k_questions.jsonl
+    reuse_plain_from: modernbert_tr_embed
+  - name: moganbert_embed
+    hf_id: moganai/MoganBERT-Embed
+    revision: c9356e2694ffc15f5cc22f186d4d4a84ebcf2330
+    dim: 768
+    doc_prefix: ""
+    max_length: 512
+    batch_size: 64
+    dtype: float32
+    weight: 1.0
+
+student:
+  hf_id: ytu-ce-cosmos/modernbert-tr-base-1k
+  revision: c2e35f553101cce5b03fbb318ef8728473fd34dd
+  max_length: 512
+  pooling: mean
+
+data:
+  corpus_path: /content/drive/MyDrive/bitirme/data/mix/mix_v3dom_450k.jsonl
+  text_column: text
+  cache_dir: /content/drive/MyDrive/bitirme/cache/teachers
+  shard_size: 10000
+  max_samples: null
+  min_chars: 10
+  val_size: 2000
+
+loss:
+  cosine_weight: 10.0
+  sim_weight: 200.0
+  resim_weight: 20.0
+  resim_margin: 0.015
+  resim_num_samples: 4096
+  gor_weight: 0.0
+
+train:
+  batch_size: 128
+  chunk_size: 32             # gradient caching: same maths, memory of 32 texts (null ran out of memory on an L4)
+  lr: 1.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.05
+  max_steps: 21600
+  grad_clip: 1.0
+  bf16: true
+  seed: 42
+  num_workers: 2
+  log_every: 25
+  diag_every: 300
+  ckpt_every: 300
+  keep_last: 2
+
+eval:
+  sts_dataset: null
+  pairs_val: /content/drive/MyDrive/bitirme/data/stage1/pairs_val.jsonl
+  query_max_length: 64
