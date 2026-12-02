@@ -1,7 +1,8 @@
-# MoganBERT pilot, geometry screen (and a possible three-teacher run): BGE-M3 + plain 8K-embed + MoganBERT-Embed,
-# equal weights, same recipe as the pair (200K mix, lr 1e-4, 5400 steps). Used first by teacher_compare to put the
-# three teachers side by side (Gram Pearson, top-10 neighbour overlap, PCs for 90% variance); 8K-embed and
-# MoganBERT-Embed are both Qwen3-8B-distilled 768-d ModernBERT-base models with different bases and tokenizers.
+# Three teachers: BGE-M3 + plain 8K-embed + MoganBERT-Embed, equal weights, same recipe as the pairs
+# (200K mix, lr 1e-4, 5400 steps, seed 42). References: BGE + 8K 67.16 (seed 43 67.25), BGE + MoganBERT 67.75.
+# Also used by teacher_compare for the geometry screen (Gram Pearson BGE~8K 0.472, BGE~Mogan 0.509, 8K~Mogan 0.478).
+# 8K-embed and MoganBERT-Embed are both Qwen3-8B-distilled 768-d ModernBERT-base models with different bases and
+# tokenizers. Earlier third teachers (Qwen3-8B, voyage-4-nano) lowered the pair; both are decoder-derived.
 #   teachers.0 = bge_m3     teachers.1 = modernbert_tr_embed     teachers.2 = moganbert_embed
 
 name: three_bge_8k_moganbert
