@@ -281,11 +281,13 @@ class _FakeEnv:
 
         env.Normalize = Normalize
         env.initial_modules: list = []  # modules a "loaded" model already has (set by a test)
+        env.registry: dict = {}  # prompts a "loaded" model ships
         env.model = None
 
         class FakeST(list):  # a SentenceTransformer is a sequence of modules
             def __init__(self, name, **kwargs):
                 super().__init__(env.initial_modules)
+                self.prompts = dict(env.registry)
                 env.loaded.append(name)
                 env.model = self
 
@@ -363,6 +365,32 @@ def test_normalize_adds_a_normalize_layer_once_and_is_part_of_the_protocol(tmp_p
 
     with pytest.raises(ValueError):  # results with and without normalisation must never share a label
         trmteb.run_evaluation("a/b", tmp_path, label="plain", normalize=True)
+
+
+def test_task_prompts_come_from_the_models_own_registry(tmp_path, monkeypatch):
+    env = _FakeEnv(monkeypatch)
+    env.registry = {"query": "Q: ", "sts": "S: ", "document": " "}
+    names = {"query": "query", "STS": "sts", "PairClassification": "sts"}
+    trmteb.run_evaluation("a/b", tmp_path, label="m", task_prompt_names=names)
+    assert env.model.prompts == {"query": "Q: ", "STS": "S: ", "PairClassification": "S: "}
+    assert env.model.default_prompt_name is None
+    info = json.loads((tmp_path / "m" / "run_info.json").read_text(encoding="utf-8"))
+    assert info["task_prompt_names"] == names and info["resolved_task_prompts"]["STS"] == "S: "
+    with pytest.raises(ValueError, match="different protocol"):  # plain and prompted results never share a label
+        trmteb.run_evaluation("a/b", tmp_path, label="m")
+    trmteb.run_evaluation("a/b", tmp_path, label="plain")
+    assert env.model.prompts == {}  # the plain protocol ignores what the model ships
+
+
+def test_task_prompts_reject_unknown_names_and_mixed_protocols(tmp_path, monkeypatch):
+    env = _FakeEnv(monkeypatch)
+    env.registry = {"query": "Q: "}
+    with pytest.raises(ValueError, match="unknown keys"):
+        trmteb.run_evaluation("a/b", tmp_path, label="m", task_prompt_names={"Retrieval": "query"})
+    with pytest.raises(ValueError, match="ships no prompt"):
+        trmteb.run_evaluation("a/b", tmp_path, label="m", task_prompt_names={"STS": "sts"})
+    with pytest.raises(ValueError, match="cannot be combined"):
+        trmteb.run_evaluation("a/b", tmp_path, label="m", query_prompt="q", task_prompt_names={"query": "query"})
 
 
 def test_scale_sensitive_tasks_are_the_classification_and_clustering_tasks():

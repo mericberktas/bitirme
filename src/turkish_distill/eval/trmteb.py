@@ -347,7 +347,7 @@ def prepare_reuse(
     return reused, remaining
 
 
-_RUN_PROTOCOL_KEYS = ("model", "revision", "dtype", "max_seq_length", "prompts", "normalize")
+_RUN_PROTOCOL_KEYS = ("model", "revision", "dtype", "max_seq_length", "prompts", "normalize", "task_prompt_names")
 
 
 def check_label_protocol(label_dir: str | Path, protocol: dict, overwrite: bool = False) -> None:
@@ -381,6 +381,22 @@ def pending_tasks(label_dir: str | Path, needed: list[str], overwrite: bool = Fa
     return [t for t in needed if t not in have]
 
 
+def resolve_task_prompts(registry: dict[str, str], task_prompt_names: dict[str, str]) -> dict[str, str]:
+    """mteb prompt table {task category or "query"/"passage": prompt text} from the model's OWN prompt registry.
+
+    `task_prompt_names` maps a TR-MTEB category (or "query"/"passage" for the two sides of retrieval) to the name of a
+    prompt the model ships, so the instruction text is read from the model and never retyped here.
+    """
+    allowed = {"query", "passage"} | (set(TASK_CATEGORIES.values()) - {"Retrieval"})
+    unknown = sorted(set(task_prompt_names) - allowed)
+    if unknown:
+        raise ValueError(f"task_prompt_names: unknown keys {unknown}; allowed: {sorted(allowed)}")
+    missing = sorted({n for n in task_prompt_names.values() if not registry.get(n)})
+    if missing:
+        raise ValueError(f"the model ships no prompt named {missing}; it has {sorted(registry)}")
+    return {key: registry[name] for key, name in task_prompt_names.items()}
+
+
 def run_evaluation(
     model: str,
     output_dir: str | Path,
@@ -397,6 +413,7 @@ def run_evaluation(
     verbosity: int = 1,
     reuse_from: Optional[str] = None,
     normalize: bool = False,
+    task_prompt_names: Optional[dict[str, str]] = None,
 ) -> Path:
     """Evaluate one model on TR-MTEB. Returns the label directory holding the results.
 
@@ -405,7 +422,14 @@ def run_evaluation(
     `reuse_from` (only with prompts): label of an earlier plain run of the SAME model/revision/
     dtype/max_seq_length in `output_dir`. Prompts change retrieval scores only, so the results of
     all non-retrieval tasks are copied from that run and only retrieval is evaluated.
+
+    `task_prompt_names`: use the prompts the model itself ships, per task category (see `resolve_task_prompts`). These
+    change every category they name, so they exclude query_prompt/passage_prompt/reuse_from.
     """
+    if task_prompt_names and (query_prompt is not None or passage_prompt is not None or reuse_from):
+        raise ValueError("task_prompt_names cannot be combined with query_prompt, passage_prompt or reuse_from")
+    if task_prompt_names:
+        resolve_task_prompts({n: n for n in task_prompt_names.values()}, task_prompt_names)  # check the keys early
     if task_names:
         unknown = sorted(set(task_names) - set(TASK_CATEGORIES))
         if unknown:
@@ -448,7 +472,7 @@ def run_evaluation(
     check_label_protocol(
         label_dir,
         {"model": model, "revision": revision, "dtype": dtype, "max_seq_length": max_seq_length, "prompts": prompts,
-         "normalize": normalize},
+         "normalize": normalize, "task_prompt_names": task_prompt_names},
         overwrite,
     )
 
@@ -467,6 +491,7 @@ def run_evaluation(
         "label": label,
         "tasks": task_names or "all",
         "prompts": prompts,
+        "task_prompt_names": task_prompt_names,
         "dtype": dtype,
         "max_seq_length": max_seq_length,
         "normalize": normalize,
@@ -504,7 +529,14 @@ def run_evaluation(
 
             if not any(isinstance(module, Normalize) for module in st_model):
                 st_model.append(Normalize())
-        st_model.prompts = prompts
+        if task_prompt_names:
+            resolved = resolve_task_prompts(dict(st_model.prompts), task_prompt_names)
+            print(f"[{label}] prompts of the model: {resolved}", flush=True)
+            info["resolved_task_prompts"] = resolved
+            (label_dir / "run_info.json").write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+            st_model.prompts = resolved
+        else:
+            st_model.prompts = prompts
         st_model.default_prompt_name = None
         tasks = benchmark if len(tasks_to_run) == len(TASK_CATEGORIES) else mteb.get_tasks(tasks=tasks_to_run, languages=["tur"])
         try:

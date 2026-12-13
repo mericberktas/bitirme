@@ -79,7 +79,7 @@ LATE_DEFAULTS = {
         "stage_lrs": None, "stage_schedule": "linear", "final_stage_layers": 0,
     },
     "loss": {"uncertainty_weighting": False, "uncertainty_lr": 0.01, "relation_on": "pooled", "cosine_reduction": "mean",
-             "teacher_combine": "weighted_mean"},
+             "teacher_combine": "weighted_mean", "pair_weighting": "none", "pair_weight_temperature": 0.5},
     "fusion": {"reduce_dims": [], "reduce_from": -1.0, "reduce_weight": 1.0},
 }
 SAMPLING_MODES = ("uniform", "prune_easy", "prune_hard", "weighted")
@@ -182,6 +182,16 @@ class LossConfig:
     # (query-wise, offset-free); the plain term also pins the absolute geometry. Not combined with gram_standardize or
     # relation_mode "shared".
     sim_row_centered: bool = False
+    # Agreement-weighted similarity term (>= 2 teachers; "none" = every text pair counts the same). For every text pair
+    # of the batch the teachers' cosines are z-scored per teacher; d = (weighted std over the teachers) /
+    # sqrt(1 + (weighted mean)^2) is their RELATIVE disagreement, and the pair's squared error in every teacher's
+    # similarity term is multiplied by exp(-d / pair_weight_temperature) ("agree") or exp(+d / ...) ("disagree", the
+    # control), scaled to mean 1 over the pairs of the batch. The weight of a pair is the same for all teachers, so its
+    # optimum stays the weighted mean of the teachers' similarities; only which pairs matter more changes. The division
+    # keeps the few very similar pairs: their raw spread is large (z >= 4: 0.99 against 0.48) though all teachers agree
+    # that they are close. The ranking hinge and the vector term are not weighted.
+    pair_weighting: str = "none"
+    pair_weight_temperature: float = 0.5
     # Sample-wise teacher weights for the vector (cosine) term, label-free (adapted from CA-MKD / COMPACT, which weight
     # teachers by their agreement with the label or the student): for every text a softmax over the teachers of
     # -loss / temperature ("easy": the teacher the student already follows gets more weight) or +loss / temperature
@@ -636,6 +646,17 @@ def validate(cfg: ExperimentConfig) -> None:
         raise ValueError(f"loss.relation_mode must be 'per_teacher' or 'shared', got {cfg.loss.relation_mode!r}")
     if cfg.loss.sim_row_centered and (cfg.loss.gram_standardize or cfg.loss.relation_mode == "shared"):
         raise ValueError("loss.sim_row_centered cannot be combined with gram_standardize or relation_mode 'shared'")
+    if cfg.loss.pair_weighting not in ("none", "agree", "disagree"):
+        raise ValueError(f"loss.pair_weighting must be 'none', 'agree' or 'disagree', got {cfg.loss.pair_weighting!r}")
+    if cfg.loss.pair_weight_temperature <= 0:
+        raise ValueError("loss.pair_weight_temperature must be positive")
+    if cfg.loss.pair_weighting != "none":
+        if len(cfg.teachers) < 2 or cfg.fusion.mode != "none" or cfg.train.teacher_sampling == "one":
+            raise ValueError("loss.pair_weighting needs at least two teachers in every step and no fusion")
+        if cfg.loss.gram_standardize or cfg.loss.sim_row_centered or cfg.loss.relation_mode == "shared":
+            raise ValueError(
+                "loss.pair_weighting cannot be combined with gram_standardize, sim_row_centered or relation_mode 'shared'"
+            )
     if cfg.loss.sample_weighting not in ("none", "easy", "hard"):
         raise ValueError(f"loss.sample_weighting must be 'none', 'easy' or 'hard', got {cfg.loss.sample_weighting!r}")
     if cfg.loss.sample_weight_temperature <= 0:

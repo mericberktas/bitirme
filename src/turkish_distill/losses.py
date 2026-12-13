@@ -72,6 +72,38 @@ def row_centered_mse(student_sims: torch.Tensor, teacher_sims: torch.Tensor) -> 
     return centred.pow(2).sum() / (n * n)
 
 
+def pair_agreement_weights(
+    targets: dict[str, torch.Tensor], weights: dict[str, float], mode: str, temperature: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Weight of every text pair from how far the teachers agree on it: (n x n weights, relative disagreement vector).
+
+    Each teacher's off-diagonal cosines are z-scored (their offsets and spreads differ), the disagreement of a pair is
+    the weighted std of its z-scores over the teachers divided by sqrt(1 + mean^2), and the weight is
+    exp(-disagreement / temperature) ("agree") or exp(+...) ("disagree"), scaled to mean 1 over the pairs. The matrix is
+    symmetric with a zero diagonal and carries no gradient (it depends on the cached teacher vectors only).
+    """
+    if mode not in ("agree", "disagree"):
+        raise ValueError(f"mode must be 'agree' or 'disagree', got {mode!r}")
+    if len(targets) < 2:
+        raise ValueError("pair weights need at least two teachers")
+    with torch.no_grad():
+        z = torch.stack([zscore(offdiag_similarities(v)) for v in targets.values()])  # (teachers, pairs)
+        w = torch.tensor([weights[name] for name in targets], device=z.device, dtype=z.dtype)
+        w = (w / w.sum())[:, None]
+        mean = (w * z).sum(dim=0)
+        spread = (w * (z - mean).pow(2)).sum(dim=0).sqrt()
+        disagreement = spread / (1.0 + mean.pow(2)).sqrt()
+        sign = -1.0 if mode == "agree" else 1.0
+        logits = sign * disagreement / temperature
+        pair = torch.exp(logits - logits.max())
+        pair = pair / pair.mean()
+        n = next(iter(targets.values())).shape[0]
+        iu = torch.triu_indices(n, n, offset=1, device=z.device)
+        matrix = torch.zeros(n, n, device=z.device, dtype=z.dtype)
+        matrix[iu[0], iu[1]] = pair
+        return matrix + matrix.T, disagreement
+
+
 def similarity_loss(
     student: torch.Tensor,
     teacher: torch.Tensor,
@@ -79,13 +111,17 @@ def similarity_loss(
     ref_mean: float = 0.30,
     ref_std: float = 0.07,
     row_centered: bool = False,
+    pair_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """MSE between the in-batch cosine-similarity matrices of student and teacher.
 
     With `standardize` (method b) only the TEACHER side is standardised and re-scaled to (`ref_mean`, `ref_std`);
     the student's own cosines stay as they are. Standardising the student too (Pearson matching) leaves its offset
     and scale free, and a student that is free to stay in a narrow cone did (mE5: 52.85 against 58.46).
+    `pair_weights` (n x n, mean 1 off the diagonal, see `pair_agreement_weights`) multiplies the squared errors.
     """
+    if pair_weights is not None and (row_centered or standardize):
+        raise ValueError("pair_weights cannot be combined with row_centered or standardize")
     if row_centered and standardize:
         raise ValueError("row_centered and standardize cannot be combined")
     if standardize:
@@ -94,6 +130,8 @@ def similarity_loss(
     t = F.normalize(teacher.float(), dim=-1)
     if row_centered:
         return row_centered_mse(s @ s.T, t @ t.T)
+    if pair_weights is not None:
+        return (pair_weights * (s @ s.T - t @ t.T).pow(2)).mean()
     return F.mse_loss(s @ s.T, t @ t.T)
 
 
@@ -335,6 +373,17 @@ class MultiTeacherLoss(nn.Module):
             )
             for name, w in sample_w.items():
                 logs[f"sw/{name}"] = float(w.mean())
+        pair_w = None  # agreement weights of the text pairs, the same for every teacher's similarity term
+        if cfg.pair_weighting != "none" and cfg.sim_weight:
+            active = {name: targets[name].to(pooled.device) for name, weight in weights.items() if weight > 0}
+            if len(active) >= 2:
+                pair_w, disagreement = pair_agreement_weights(
+                    active, weights, cfg.pair_weighting, cfg.pair_weight_temperature
+                )
+                n = pair_w.shape[0]
+                logs["pair/disagreement"] = float(disagreement.mean())
+                # share of the pairs that effectively count (1 = all equally): (sum w)^2 / (pairs * sum w^2), mean w = 1
+                logs["pair/effective_share"] = float(n * (n - 1) / pair_w.pow(2).sum())
         self_mask = None
         if self.uses_bank():
             if self.bank is None or self.bank.indices is None:
@@ -392,7 +441,7 @@ class MultiTeacherLoss(nn.Module):
                 if cfg.sim_weight and scale["sim"] > 0:
                     s = similarity_loss(
                         rel, target, cfg.gram_standardize, cfg.gram_target_mean, cfg.gram_target_std,
-                        cfg.sim_row_centered,
+                        cfg.sim_row_centered, pair_w,
                     )
                     rel_parts = rel_parts + self._uw(name, "sim", cfg.sim_weight * scale["sim"] * s, logs)
                     logs[f"sim/{name}"] = float(s.detach())
