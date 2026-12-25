@@ -26,7 +26,10 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from .trmteb import _fmt, _mean, check_label_protocol, collect_task_scores, pending_tasks, run_with_write_retries, sanitize_label
+from .trmteb import (
+    _fmt, _mean, check_label_protocol, collect_task_scores, pending_tasks, resolve_task_prompts, run_with_write_retries,
+    sanitize_label,
+)
 
 MIZAN_MTEB_VERSION = "1.38.51"
 MTEB_INSTALL = 'pip install --ignore-requires-python "mteb==1.38.51" "datasets<4"'
@@ -304,11 +307,17 @@ def run_evaluation(
     overwrite: bool = False,
     verbosity: int = 1,
     normalize: bool = False,
+    task_prompt_names: Optional[dict[str, str]] = None,
 ) -> Path:
     """Evaluate one model on the Mizan Turkish tasks (all 14, or `task_names`, which may also name EXTRA_TASKS).
-    Plain encoding, no prompts.
+    Plain encoding, no prompts, unless `task_prompt_names` is given.
 
-    `model` is a Hugging Face id or a local path (e.g. a trained student's `final/` directory)."""
+    `model` is a Hugging Face id or a local path (e.g. a trained student's `final/` directory).
+    `task_prompt_names`: use the prompts the model itself ships, per task category ("query"/"passage" for the two
+    sides of retrieval), exactly as in the TR-MTEB evaluation (`trmteb.resolve_task_prompts`); the text is read from
+    the model, never retyped."""
+    if task_prompt_names:
+        resolve_task_prompts({n: n for n in task_prompt_names.values()}, task_prompt_names)  # check the keys early
     if task_names:
         unknown = sorted(set(task_names) - set(TASK_CATEGORIES) - set(EXTRA_TASKS))
         if unknown:
@@ -335,6 +344,8 @@ def run_evaluation(
     label_dir = Path(output_dir) / label
     label_dir.mkdir(parents=True, exist_ok=True)
     protocol = {"model": model, "revision": revision, "dtype": dtype, "max_seq_length": max_seq_length, "prompts": {}, "normalize": normalize}
+    if task_prompt_names:
+        protocol["task_prompt_names"] = dict(task_prompt_names)
     check_label_protocol(label_dir, protocol, overwrite)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -360,7 +371,14 @@ def run_evaluation(
 
             if not any(isinstance(module, Normalize) for module in st_model):
                 st_model.append(Normalize())
-        st_model.prompts = {}
+        if task_prompt_names:
+            resolved = resolve_task_prompts(dict(st_model.prompts), task_prompt_names)
+            print(f"[{label}] prompts of the model: {resolved}", flush=True)
+            info["resolved_task_prompts"] = resolved
+            (label_dir / "run_info.json").write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+            st_model.prompts = resolved
+        else:
+            st_model.prompts = {}
         st_model.default_prompt_name = None
         regular = [t for t in todo if t not in EXTRA_TASKS]
         tasks = list(mteb.get_tasks(tasks=regular, languages=["tur"])) if regular else []

@@ -110,3 +110,8 @@ def test_extra_task_is_accepted_by_name_and_builds_with_mteb_138(tmp_path):
         pytest.skip("the extra task is written for mteb 1.38")
     task = mizan.extra_task("TurkishConstitutionalCourtViolation")
     assert task.metadata.name == "TurkishConstitutionalCourtViolation" and task.metadata.main_score == "accuracy"
+
+
+def test_task_prompt_names_are_checked_before_importing_mteb(tmp_path):
+    with pytest.raises(ValueError, match="unknown keys"):
+        mizan.run_evaluation(model="x", output_dir=tmp_path, task_prompt_names={"NotACategory": "sts"})
